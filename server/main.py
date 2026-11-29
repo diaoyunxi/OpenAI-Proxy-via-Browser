@@ -57,6 +57,26 @@ HEADER_TARGET_HOST = "x-oap-host"
 #: 请求头：用于覆盖默认超时（秒）
 HEADER_TIMEOUT = "x-oap-timeout"
 
+#: 扩展页面的 Origin 前缀。浏览器对 WebSocket 强制携带 Origin，普通网页
+#: 无法伪造，因此可据此把 /ws 限制为扩展专用通道。
+_WS_EXTENSION_ORIGIN_PREFIXES = ("chrome-extension://", "moz-extension://")
+
+
+def _ws_origin_allowed(origin: str | None) -> bool:
+    """判断 WebSocket 握手来源是否允许接入 /ws。
+
+    ``OAP_WS_ALLOWED_ORIGINS`` 配置后按精确值匹配（可只放行自己的扩展 ID）；
+    未配置时采用内置策略：允许扩展页面的 Origin，以及不带 Origin 的本地
+    脚本 / 测试连接，其余网页一律拒绝。
+    """
+    allowed = CONFIG.ws_allowed_origins
+    if allowed:
+        return bool(origin) and origin in allowed
+    if not origin:
+        return True
+    return origin.startswith(_WS_EXTENSION_ORIGIN_PREFIXES)
+
+
 bridge = BrowserBridge(CONFIG)
 
 
@@ -472,6 +492,11 @@ async def _check_disconnected(checker: Any) -> bool:
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     """与 Chrome 扩展通信的 WebSocket 端点。"""
+    origin = websocket.headers.get("origin", "")
+    if not _ws_origin_allowed(origin):
+        logger.warning("拒绝非扩展来源的 WebSocket 连接：origin=%s", origin)
+        await websocket.close(code=4403, reason="forbidden origin")
+        return
     await websocket.accept()
     session_id = await bridge.register(websocket)
     if session_id is None:

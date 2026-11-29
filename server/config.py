@@ -107,6 +107,7 @@ class GatewayConfig:
     default_model: str
     models: list[str]
     allow_cors_any: bool
+    ws_allowed_origins: list[str]
 
     @classmethod
     def from_env(cls) -> "GatewayConfig":
@@ -125,6 +126,7 @@ class GatewayConfig:
             default_model=_read_str("OAP_DEFAULT_MODEL", "browser-proxy"),
             models=_read_list("OAP_MODELS", ["browser-proxy"]),
             allow_cors_any=_read_bool("OAP_ALLOW_CORS_ANY", False),
+            ws_allowed_origins=_read_list("OAP_WS_ALLOWED_ORIGINS", []),
         )
 
     def validate(self) -> None:
