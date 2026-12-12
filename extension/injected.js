@@ -31,8 +31,8 @@
     urlPattern: '',
     urlRegex: null,
     seq: 0,
-    /** 是否回传解析出的网络文本；MVP 阶段文本真相源是 DOM，默认关闭以降低开销 */
-    withText: false,
+    /** 是否回传解析出的网络文本；按用户要求改为默认开启，作为完成判定/回传的文本源 */
+    withText: true,
     /** 当前流是否已上报过「有数据流动」信号，避免每个数据行都发一次消息 */
     signalSent: false
   };
@@ -101,9 +101,18 @@
     try {
       data = JSON.parse(payload);
     } catch (err) {
-      return '';
+      // 非 JSON 的 SSE data（纯文本增量）直接作为文本返回
+      return payload;
     }
-    return deepFindText(data, 0);
+    var found = deepFindText(data, 0);
+    if (found) {
+      return found;
+    }
+    // 某些站点直接把整段文本放在顶层字符串/数组里；兜底避免回传整段 JSON
+    if (typeof data === 'string') {
+      return data;
+    }
+    return '';
   }
 
   /**

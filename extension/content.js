@@ -8,7 +8,8 @@
  *
  * 设计约定：
  *   - 文本真相源是 DOM：不同站点的 SSE 结构千差万别，只有 DOM 是通用且可靠的；
- *   - 网络嗅探脚本（injected.js）只提供「有数据流动 / 流已结束」两类信号，用于加速结束判定；
+ *   - 网络信号（默认由 Service Worker 的 chrome.debugger 监听返回流提供，injected.js 页面嗅探作补充）
+ *     只提供「有数据流动 / 流已结束」两类信号，用于加速结束判定；
  *   - 轮询与结束判定全部放在 content script 中完成，避免 Service Worker 休眠导致状态丢失。
  */
 (function () {
@@ -1632,21 +1633,14 @@
     }
     window.postMessage({ __oap: 'OAP_NET_CHANNEL', type: 'disarm' }, '*');
 
-    // 结束前最后一次旧内容剥离：轮询期的剥离可能因容器切换、表示差异而失败，
-    // 导致结果里混着发送前的旧对话（表现为「返回上一轮的回复」）。
-    if (current.hasContent && current.snapshot) {
-      current.lastText = stripStaleBeforeFinish(current.lastText, current.snapshot);
-    }
-    // 清理回复文本，移除系统标记和噪音（是否保留思考过程按站点配置）
-    var text = cleanReplyText(current.lastText, current.profile.keepThinking === true);
-    // 兜底防线：锁定内容非空但清洗后为空，说明全是 UI 噪音碎片，
-    // 不能把空串当成功回复返回（表现为「AI 未回复返回空」），改为报错。
-    if (!text && current.lastText && current.lastText.trim()) {
+    // 仅使用 completion/对话流文本；不再从页面 DOM 提取回复
+    var text = String(current.lastText || '').trim();
+    if (!text) {
       report({
         action: 'error',
         requestId: current.requestId,
         code: 'empty_reply',
-        message: '锁定的回复内容清洗后为空（均为页面 UI 噪音），未提取到有效回复'
+        message: 'completion/对话流未返回可用文本内容'
       });
       return;
     }
@@ -1656,33 +1650,10 @@
       text: text,
       finishReason: finishReason,
       // 本条结果回传后，下一轮任务开始前需要「开启新对话」（由 background 执行导航）。
-      // 不在这里直接跳转：本脚本整页跳转会与紧接着到达的下一轮请求抢跑，
-      // 导致任务被投递到正在卸载的旧文档后无声丢失。
       needNewChat: true
     };
 
-    // 诊断：输出回复容器的标签/class 与命中的思考块，便于定位「答案丢失」类问题
-    try {
-      var dbgEl = current.element;
-      var dbg = 'root=' + (dbgEl ? dbgEl.tagName + '.' + (dbgEl.className || '').toString().slice(0, 50) : 'null');
-      if (dbgEl) {
-        var tb = [];
-        var da = dbgEl.querySelectorAll('*');
-        for (var di = 0; di < da.length && tb.length < 6; di += 1) {
-          if (isThinkBlock(da[di])) {
-            tb.push(da[di].tagName + '.' + (da[di].className || '').toString().slice(0, 30));
-          }
-        }
-        dbg += ' | thinkBlocks=[' + (tb.join('; ') || 'none') + ']';
-      }
-      dbg += ' | replyLen=' + text.length;
-      report({ action: 'log', level: 'debug', message: '[content][diag] ' + dbg });
-    } catch (e) {
-      // 诊断失败不影响主流程
-    }
-
-    // 结果已回传；会话重置标记已在 payload 中交给 background 处理，
-    // 避免本脚本跳转与下一轮请求抢跑。
+    report({ action: 'log', level: 'debug', message: '[content][diag] source=network replyLen=' + text.length });
     report(payload);
   }
 
@@ -1705,7 +1676,7 @@
   }
 
   /**
-   * 每一轮轮询：读取文本、上报增量、判定是否结束。
+   * 每一轮轮询：仅读取 completion/对话流文本，判定是否结束。
    */
   function tick() {
     if (!job) {
@@ -1713,170 +1684,25 @@
     }
     var now = Date.now();
     var elapsed = now - job.startedAt;
-    // 站点级开关：为 true 时把思考过程以 <think> 包裹一并回传，否则只取最终答案。
-    // 未配置的站点读到 undefined（falsy），即默认丢弃思考过程。
-    var keepThink = job.profile.keepThinking === true;
 
-    var element = null;
-    if (job.profile.responseSelector) {
-      try {
-        element = document.querySelector(job.profile.responseSelector);
-      } catch (err) {
-        element = null;
-      }
-    }
-    // 复用本轮任务已选定的 element（深度思考块折叠时 innerText 检测不到变化，
-    // 每轮重选会抖动；选定一次后持续复用，直到容器失效）。
-    if (!element && job.element && document.body.contains(job.element) && isVisible(job.element)) {
-      element = job.element;
-    }
-    if (!element) {
-      element = pickResponseElement(job.snapshot, job.prompt);
-      job.element = element;
-    }
-    // 基线随容器走：虚拟列表可能重建节点导致 element 更换，旧基线对新容器完全错位，
-    // 必须在容器变化时重新记录（而非只在任务开始记录一次）。
-    if (element && job.baselineEl !== element) {
-      job.baselineEl = element;
-      var snapText = job.snapshot.has(element) ? job.snapshot.get(element) : '';
-      // 容器切换后旧前缀不再适用，宽松基线需重新探测
-      job.looseBaseline = null;
-      job.looseMisses = 0;
-      job.looseEmptyPolls = 0;
-      // 基线只有真的「贴在当前容器文本开头」时才具备剥离意义。
-      // SPA / 虚拟列表复用节点时，快照里的旧文本与当前文本可能完全不同序
-      // （整体替换、折叠思考块导致 innerText 与 textContent 差异），
-      // 此时强行记为基线会让后续剥离错位：轻则旧内容剥不掉，重则把本轮
-      // 新回复当成旧内容整段剥掉（表现为「AI 已回复但不向 server 返回」）。
-      // 故记录前先做同源校验（快照与当前文本都用 readText 读取），不匹配就放弃基线。
-      var currentPlain = readText(element);
-      if (snapText && currentPlain && currentPlain.indexOf(snapText) === 0) {
-        job.baselineText = snapText;
-        log('容器切换，重新记录基线文本 ' + job.baselineText.length + ' 字符', 'debug');
-      } else {
-        job.baselineText = '';
-        if (snapText) {
-          log('容器切换，快照文本（' + snapText.length + ' 字符）不是当前内容前缀，' +
-            '放弃精确基线，改由宽松剥离兜底', 'debug');
-        }
-      }
-    }
-
-    var text = readReplyText(element, keepThink);
-    // 容器切换后若本轮已积累过内容，用「已积累的新回复」在新文本里定位：
-    // 新容器文本 = [旧内容][已积累的新回复][新增]，已积累部分必然存在其中，
-    // 用它定位比拿快照基线去猜更可靠，且不会误伤本轮已确认的内容。
-    if (text && job.hasContent && job.lastText && job.lastText.length > 20) {
-      var anchor = text.indexOf(job.lastText);
-      if (anchor > 0) {
-        text = text.slice(anchor).trim();
-      }
-    }
-    // 基线剥离：readReplyText 的输出若以基线（旧回复）为前缀，则切掉前缀只保留新内容；
-    // 前缀不匹配（容器被整体替换、或归一化导致错位）时保留全量，宁可多带旧文也不丢新回复。
-    if (text && job.baselineText && text.indexOf(job.baselineText) === 0) {
-      var stripped = text.slice(job.baselineText.length).trim();
-      // 防御：剥离后为空说明基线恰好等于当前全文（虚拟列表整段重渲染等场景），
-      // 此时基线已失效，回退使用原文，避免把新回复整段剥掉导致提取为空
-      if (stripped) {
-        text = stripped;
-      } else {
-        job.baselineText = ''; // 基线失效，后续轮次不再剥离
-        log('基线剥离后为空，判定基线失效，回退全文', 'warn');
-      }
-    } else if (text && text.length >= 50) {
-      // 宽松基线剥离兜底（逻辑见 stripLooseBaseline）：精确前缀未命中时从快照找
-      // 旧内容前缀剥掉，只保留本轮新回复；old-only poll 返回 '' 但不禁用后续匹配。
-      text = stripLooseBaseline(text, job);
-    }
-    // 无效内容拦截（必须在 prompt 剥离之前，用原始 text 判断）：
-    // AI 回复开始前页面上有三类「假信号」会被误当回复容器锁定：
-    //   1) 用户消息回声：容器文本 = prompt + 少量 UI 标签（如「你好Instant」），
-    //      若先剥 prompt 再判回声，indexOf(prompt)===0 永远为假，校验形同虚设；
-    //   2) 纯 UI 噪音：回复区先渲染模式徽标（DeepThinkSearch 等）/免责声明，
-    //      正文未到，cleanReplyText 清洗后为空。旧逻辑把这类静止碎片记为
-    //      hasContent=true，稳定后提前 finish 且清洗后返回空串，
-    //      表现为「AI 未回复 crx 就返回空」；
-    //   3) 思考占位：模型正在深度思考，回复区只有 "Thinking" / "思考中" 这类
-    //      临时标题（无时间量，THINK_TITLE_PATTERNS 匹配不到）。旧逻辑会把它记为
-    //      hasContent=true，配合 net_done 后只需 6 次稳定轮询（约 2.4s）就收尾，
-    //      表现为「模型还在思考，扩展就返回了 ThinkingThinking」。
-    // 处理：清空锁定容器强制重探、不计稳定、不计 hasContent；
-    // 且不 return——保证下方超时判定仍可触发，AI 始终不回复时按 no_response 报错。
-    // 注意 isThinkPlaceholder 独立于 cleanReplyText：保留思考（keepThink=true）时
-    // cleanReplyText 不做标题剥离，必须由它兜住占位。
-    if (
-      text &&
-      (isPromptEcho(text, job.prompt) ||
-        isThinkPlaceholder(text) ||
-        !cleanReplyText(text, keepThink))
-    ) {
-      // 节流日志：同一碎片文本只记一次，避免每轮轮询刷屏
-      if (job.noiseLoggedText !== text) {
-        job.noiseLoggedText = text;
-        log('命中的是用户消息回声或纯 UI 噪音，丢弃并重探容器', 'warn');
-      }
-      // 仅在「尚未积累有效回复」时才清空容器重探：
-      // 已积累内容后再清空，会让容器在多个候选之间反复横跳，每轮读到的文本
-      // 都被当成噪音丢弃，hasContent 永远为假，最终只能超时报 no_response
-      // ——正是「AI 一直在输出，扩展却不向 server 返回内容」的成因之一。
-      //
-      // 例外：容器内含思考块时说明模型正在思考、答案尚未渲染（丢弃思考模式下
-      // 此时 text 为空）。思考块本身是稳定的，重探只会让容器反复横跳，
-      // 应保持当前容器继续等待答案。
-      if (!job.hasContent && job.element && !containsThinkBlock(job.element)) {
-        job.element = null;
-        job.baselineEl = null;
-        job.baselineText = null;
-        job.looseBaseline = null;
-        job.looseMisses = 0;
-        job.looseEmptyPolls = 0;
-      }
-      job.stablePolls = 0;
-      text = '';
-    }
-    // 若本轮文本「只有思考内容」（最终答案尚未产出），不作为答案：
-    // 记录为兜底文本、不计稳定、不置 hasContent，继续等待答案；
-    // 只有直到超时都拿不到答案时，才会用它兜底返回（见下方超时分支）。
-    if (text && isThinkOnlyText(text)) {
-      if (!job.thinkFallback) {
-        log('当前只读到模型思考内容、尚无最终答案，继续等待', 'debug');
-      }
-      job.thinkFallback = text;
-      job.stablePolls = 0;
-      text = '';
-    }
-    // prompt 前缀剥离：若最终选中的是「累积型祖先容器」（文本=旧对话+prompt+新回复），
-    // 基线剥掉旧对话后开头残留的是本次 prompt，需一并剥掉才是纯回复。
+    var text = String(job.netText || '');
+    // prompt 前缀剥离：部分站点会把用户输入回显在流文本开头
     if (text && job.prompt && text.indexOf(job.prompt) === 0) {
       text = text.slice(job.prompt.length).trim();
     }
+
     if (text && text !== job.lastText) {
-      // DOM 是累积文本，通常只需取新增部分；若发生重排则整段替换
-      var delta = text.indexOf(job.lastText) === 0 ? text.slice(job.lastText.length) : text;
       job.lastText = text;
       job.lastChangeAt = now;
       job.hasContent = true;
       job.stablePolls = 0; // 内容有变化，重置连续稳定计数
-      // 注意：无论外部请求是否流式，CRX 都只攒完整结果，不在过程中上报增量区块。
-      // 增量仅在 done 时随完整文本一次性回传，避免把未完成的碎片透传给请求端。
-      if (delta) {
-        report({ action: 'log', level: 'debug', message: '[content] 累积增量 ' + delta.length + ' 字符（暂不回传）' });
-      }
     } else if (text && text === job.lastText) {
-      // 本轮文本与上一轮一致，连续稳定计数 +1
       job.stablePolls += 1;
     } else {
-      // text 为空：可能是「尚无可读内容」，也可能是虚拟列表重渲染导致容器暂时失联。
-      // 后者发生时任务往往已有内容（hasContent=true），若清零稳定计数会导致
-      // 回复完成后永远无法满足结束条件（表现为「回复完扩展不返回」）。
-      // 因此这里统一按稳定处理：无内容时 hasContent=false 不会触发结束，无副作用；
-      // 有内容时容器短暂失联不再阻断结束判定。
       job.stablePolls += 1;
     }
 
-    // 工具调用相关的硬防护：若当前文本疑似「还没输出完的 JSON」，一律清零稳定计数、
-    // 绝不判定完成——否则半截 JSON 会被当作结果回传给客户端（见 looksLikeTruncatedJson 注释）。
+    // 工具调用相关的硬防护：若当前文本疑似「还没输出完的 JSON」，一律清零稳定计数。
     if (job.lastText && looksLikeTruncatedJson(job.lastText)) {
       if (!job.truncatedJsonLogged) {
         job.truncatedJsonLogged = true;
@@ -1885,69 +1711,29 @@
       job.stablePolls = 0;
     }
 
-    // 结束判定：基于「连续多次轮询文本无变化」，而非绝对静默时长。
-    //   - 流式站点（已收到 net_done）：流真结束后只需较短连续稳定窗口，给 DOM 渲染留缓冲；
-    //   - 无网络信号站点：需很长连续稳定窗口，容忍深度思考的自然长停顿，避免提前截断。
+    // 结束判定：仅基于 completion/对话流文本。
+    //   - 已收到 net_done：短稳定窗口；
+    //   - 未收到 net_done：长稳定窗口兜底（防止站点不发 [DONE]）。
     var requiredPolls = job.netDone ? CFG.stablePollsAfterNet : CFG.stablePollsDomOnly;
-    // 关键守卫：若「网络结束信号之后」页面文本仍在增长（且超出前端渲染滞后的宽限），
-    // 说明该信号并不代表答案流结束。常见伪信号来源：
-    //   - 辅助请求（会话查询、预检、心跳）先于答案流结束；
-    //   - debugger 降级路径对「任意一个被跟踪请求」结束即上报；
-    //   - 嗅探读取异常。
-    // 若不撤销，稳定窗口会从 10s 骤降到 2.4s，模型在生成中途的正常停顿（深度思考切段、
-    // 长回答的分段渲染）就会被误判为「已完成」——表现为「生成到一半就结束」。
     if (job.netDone && job.netDoneAt && job.lastChangeAt > job.netDoneAt + CFG.netDoneRenderGraceMs) {
       requiredPolls = CFG.stablePollsDomOnly;
       if (!job.netSignalDistrusted) {
         job.netSignalDistrusted = true;
-        log('网络结束信号之后文本仍在增长，判定该信号不代表答案流结束，恢复长稳定窗口', 'warn');
+        log('网络结束信号之后文本仍在增长，恢复长稳定窗口', 'warn');
       }
     }
-    // 文本「看起来就是一整段完整的工具调用 JSON」时改用更长的稳定窗口：模型往往还会接着
-    // 输出正文（思考结束后的答案、下一个调用、补充说明），过早收尾会把这段 JSON 直接送去
-    // 执行（表现为「AI 还没回复完就把工具调用执行了」）。
     if (job.hasContent && job.lastText && isToolCallJson(job.lastText)) {
       requiredPolls = Math.max(requiredPolls, CFG.toolCallStablePolls);
     }
     if (job.hasContent && job.stablePolls >= requiredPolls && elapsed >= CFG.startGraceMs) {
-      // 旧内容校验：虚拟列表重建节点后，含旧回复全文的新节点不在快照中，
-      // 其文本会被整体误当作新内容（表现为「第二次返回第一次的回复」）。
-      // 判定必须用「旧内容占比」而不是「是否互相包含」：累积型容器的文本天然是
-      // 旧对话 + 本轮回复，用包含关系判定必然命中，会把正常结果整体误判为旧回复，
-      // 反复重探容器并清空已积累内容，最终拖到超时（表现为不向 server 返回）。
-      if (job.staleRetries < 2) {
-        var coverRatio = staleCoverRatio(job.lastText, job.snapshot);
-        if (coverRatio >= STALE_COVER_RATIO) {
-          job.staleRetries += 1;
-          log('稳定内容 ' + Math.round(coverRatio * 100) + '% 与发送前页面重叠，疑似旧回复，重探容器（第 ' +
-            job.staleRetries + ' 次）', 'warn');
-          job.element = null;
-          job.baselineEl = null;
-          job.baselineText = null;
-          job.looseBaseline = null;
-          job.looseMisses = 0;
-          job.looseEmptyPolls = 0;
-          job.lastText = '';
-          job.hasContent = false;
-          job.stablePolls = 0;
-          return;
-        }
-      }
       finishJob('stop');
       return;
     }
     if (elapsed >= job.timeoutMs) {
       if (job.hasContent) {
         finishJob('length');
-      } else if (job.thinkFallback) {
-        // 超时仍未产出答案，但页面确实只有思考内容：按「可以返回但标明」的约定兜底返回。
-        // <think> 标签会被客户端识别并灰显，不会被误当成正常答案。
-        log('超时仍未产出最终答案，兜底返回模型思考内容（已用 <think> 标明）', 'warn');
-        job.lastText = job.thinkFallback;
-        job.hasContent = true;
-        finishJob('length');
       } else {
-        failJob('no_response', '未在超时时间内检测到回答内容，请检查输入框/发送按钮选择器，或手动配置响应容器选择器');
+        failJob('no_response', '未在超时时间内从 completion/对话流中检测到回答内容，请检查响应 URL 匹配规则');
       }
     }
   }
@@ -1997,13 +1783,13 @@
       log('文本写入后校验未通过，仍继续尝试发送', 'warn');
     }
 
-    // 开启网络嗅探，用于加速结束判定
+    // 开启网络嗅探，并回传 completion/对话流的文本内容（按配置改为仅使用该流）
     window.postMessage(
       {
         __oap: 'OAP_NET_CHANNEL',
         type: 'arm',
         urlPattern: profile.responseUrlPattern || '',
-        withText: false
+        withText: true
       },
       '*'
     );
@@ -2047,6 +1833,7 @@
       baselineEl: null,
       baselineText: null,
       lastText: '',
+      netText: '',              // 从 completion/对话流累计的文本（唯一内容来源）
       hasContent: false,
       netDone: false,
       netDoneAt: 0,             // 收到流结束信号的时间戳，用于判断信号之后文本是否仍在增长
@@ -2077,14 +1864,26 @@
       return;
     }
     if (data.type === 'net_text') {
-      // 网络文本在 MVP 阶段仅用于诊断统计，不作为文本源，故不上报以免产生高频消息
-      if (typeof data.text === 'string') {
+      // 按配置：仅使用 completion/对话流文本作为回复内容
+      if (typeof data.text === 'string' && data.text) {
         netTextLength += data.text.length;
+        if (data.text.indexOf(job.netText) === 0) {
+          job.netText = data.text;
+        } else if (job.netText.indexOf(data.text) === 0) {
+          // 重复/回退片段，忽略
+        } else {
+          job.netText += data.text;
+        }
+        job.lastText = job.netText;
+        job.lastChangeAt = Date.now();
+        job.hasContent = job.netText.trim().length > 0;
+        job.stablePolls = 0;
       }
       return;
     }
     if (data.type === 'net_signal') {
-      // 每个任务只上报一次：仅需让 Service Worker 知道网络通道有效，从而取消 debugger 降级
+      // 每个任务只上报一次：仅需让 Service Worker 知道网络通道有效；
+      // debugger 返回流监听仍会在后台继续，两条通道互为补充。
       if (!job.signalReported) {
         job.signalReported = true;
         report({ action: 'net_signal', requestId: job.requestId, source: 'page' });
@@ -2098,10 +1897,8 @@
       return;
     }
     if (data.type === 'net_error') {
-      // 嗅探读取失败**不等于**答案流结束：只记日志，绝不置 netDone——
-      // 置了会把稳定窗口从 10s 缩到 2.4s，若此时答案仍在生成就会被截断。
-      // 交给 DOM 稳定判定（长窗口）兜底更安全。
-      log('网络嗅探读取失败（不影响 DOM 文本提取，结束判定退回长窗口）：' + (data.message || ''), 'warn');
+      // 嗅探读取失败不等于答案流结束：只记日志，不置 netDone。
+      log('网络嗅探读取失败（将继续等待流文本/结束信号）：' + (data.message || ''), 'warn');
     }
   }
 
@@ -2128,7 +1925,7 @@
       }
       return;
     }
-    // Service Worker 通过 debugger 通道捕获到的网络信号，作用与页面内嗅探一致
+    // Service Worker 通过 debugger 通道（默认返回流监听）捕获到的网络信号，作用与页面内嗅探一致
     if (message.action === 'net_signal_external') {
       if (job) {
         report({ action: 'net_signal', requestId: job.requestId, length: netTextLength, source: 'debugger' });

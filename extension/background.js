@@ -5,7 +5,8 @@
  *   1. 与本地网关维持 WebSocket 长连接（心跳 + 指数退避重连 + alarms 兜底唤醒）；
  *   2. 接收网关下发的 execute 指令，定位目标标签页并派发给 content script；
  *   3. 汇聚 content script 的增量与结果，回传给网关；
- *   4. 当页面网络嗅探失效时，降级启用 chrome.debugger 抓包判定响应结束。
+ *   4. 默认启用 chrome.debugger 监听返回流，用于判定响应结束；
+ *      页面内嗅探仍作为补充信号，debugger 挂载失败时退回 DOM 稳定判定。
  *
  * 注意：Service Worker 空闲约 30 秒会被回收，因此：
  *   - 所有事件监听器必须在顶层同步注册；
@@ -18,8 +19,6 @@
 var DEFAULT_GATEWAY_URL = 'ws://127.0.0.1:8080/ws';
 /** 心跳间隔（毫秒），需小于 Service Worker 的 30 秒空闲阈值 */
 var HEARTBEAT_MS = 20000;
-/** 发起任务后等待首个网络信号的时间，超时则降级为 debugger 抓包 */
-var NETWORK_GRACE_MS = 10000;
 /** 下发 run 后等待 content script 回 accepted 的上限：超时说明指令没送达，需重试 */
 var ACCEPT_TIMEOUT_MS = 15000;
 /** 会话重置导航后，等待新文档 content script 就绪（hello 上报）的上限 */
@@ -609,34 +608,35 @@ function executeTask(options) {
           console.info('[oap] 站点 ' + hostOf(tab.url || '') + ' 未配置输入框选择器，将尝试自动识别');
         }
 
-        var task = {
-          requestId: options.requestId,
-          tabId: tab.id,
-          startedAt: Date.now(),
-          timeoutMs: options.timeoutMs,
-          reporter: options.reporter,
-          netTimer: setTimeout(function () {
-            armDebugger(tab.id, profile.responseUrlPattern || '');
-          }, NETWORK_GRACE_MS),
-          networkSeen: false,
-          chunks: [],
-          accepted: false,
-          retried: false,
-          acceptedTimer: null,
-          taskTimer: null,
-          runMessage: null
-        };
-        state.currentTask = task;
+        // 默认使用 debugger 监听返回流：先完成挂载再下发任务，避免错过首个响应分片。
+        // 挂载失败时 armDebugger 内部会吞掉异常，任务仍由页面嗅探 / DOM 稳定判定兜底。
+        return armDebugger(tab.id, profile.responseUrlPattern || '').then(function () {
+          var task = {
+            requestId: options.requestId,
+            tabId: tab.id,
+            startedAt: Date.now(),
+            timeoutMs: options.timeoutMs,
+            reporter: options.reporter,
+            networkSeen: false,
+            chunks: [],
+            accepted: false,
+            retried: false,
+            acceptedTimer: null,
+            taskTimer: null,
+            runMessage: null
+          };
+          state.currentTask = task;
 
-        // 任务硬超时兜底：即便 content script 因任何原因彻底失联（页面被关掉、刷新中途、
-        // 脚本异常），也能释放 currentTask，避免后续请求被 browser_busy 永久拒绝。
-        task.taskTimer = setTimeout(function () {
-          if (state.currentTask === task) {
-            failCurrentTask('browser_timeout', '浏览器侧任务超时未完成，已强制释放（避免后续请求被拒）');
-          }
-        }, (options.timeoutMs || 180000) + TASK_HARD_TIMEOUT_GRACE_MS);
+          // 任务硬超时兜底：即便 content script 因任何原因彻底失联（页面被关掉、刷新中途、
+          // 脚本异常），也能释放 currentTask，避免后续请求被 browser_busy 永久拒绝。
+          task.taskTimer = setTimeout(function () {
+            if (state.currentTask === task) {
+              failCurrentTask('browser_timeout', '浏览器侧任务超时未完成，已强制释放（避免后续请求被拒）');
+            }
+          }, (options.timeoutMs || 180000) + TASK_HARD_TIMEOUT_GRACE_MS);
 
-        dispatchRun(task, profile, options.prompt);
+          dispatchRun(task, profile, options.prompt);
+        });
       });
   });
 }
@@ -835,10 +835,6 @@ function clearTaskTimers(task) {
   if (!task) {
     return;
   }
-  if (task.netTimer) {
-    clearTimeout(task.netTimer);
-    task.netTimer = null;
-  }
   if (task.acceptedTimer) {
     clearTimeout(task.acceptedTimer);
     task.acceptedTimer = null;
@@ -893,10 +889,6 @@ function onContentMessage(message, tabId) {
         return;
       }
       task.networkSeen = true;
-      if (task.netTimer) {
-        clearTimeout(task.netTimer);
-        task.netTimer = null;
-      }
       return;
     case 'chunk':
       // CRX 已改为「攒完整结果后一次性回传」，正常不会收到增量块。
@@ -905,10 +897,6 @@ function onContentMessage(message, tabId) {
         return;
       }
       task.networkSeen = true;
-      if (task.netTimer) {
-        clearTimeout(task.netTimer);
-        task.netTimer = null;
-      }
       return;
     case 'done':
       if (task.requestId !== message.requestId) {
@@ -932,19 +920,30 @@ function onContentMessage(message, tabId) {
   }
 }
 
-// ------------------------------------------------------------------ debugger 降级
+// ------------------------------------------------------------------ debugger 返回流监听
 
 /**
- * 挂载 debugger，用于在网络嗅探失效时判定响应结束。
+ * 挂载 debugger 监听返回流（默认路径）。
+ *
+ * 任务下发前调用并等待其完成，确保首个响应分片不会漏掉；挂载失败时返回 false，
+ * 由页面内嗅探 / DOM 稳定判定兜底，不阻断任务。
+ *
  * @param {number} tabId 标签页 id
  * @param {string} pattern 响应 URL 匹配规则
+ * @returns {Promise<boolean>} 已挂载返回 true
  */
 function armDebugger(tabId, pattern) {
   if (state.debugSession) {
-    return;
+    if (state.debugSession.tabId === tabId) {
+      // 同一标签页已有调试会话：只更新匹配规则，避免重复 attach
+      state.debugSession.pattern = pattern || '';
+      return Promise.resolve(true);
+    }
+    // 目标任务已切换：先卸载旧会话，再挂载到新标签页
+    detachDebugger(state.debugSession.tabId);
   }
   var target = { tabId: tabId };
-  chrome.debugger
+  return chrome.debugger
     .attach(target, DEBUGGER_VERSION)
     .then(function () {
       return chrome.debugger.sendCommand(target, 'Network.enable', {
@@ -955,11 +954,13 @@ function armDebugger(tabId, pattern) {
     })
     .then(function () {
       state.debugSession = { tabId: tabId, tracked: new Set(), pattern: pattern || '' };
-      console.info('[oap] 网络嗅探未生效，已降级启用 debugger 抓包');
+      console.info('[oap] 已启用 debugger 监听返回流（tab=' + tabId + '）');
+      return true;
     })
     .catch(function (err) {
-      console.warn('[oap] debugger 挂载失败：', err);
+      console.warn('[oap] debugger 挂载失败，返回流监听退回页面嗅探 / DOM 稳定判定：', err);
       state.debugSession = null;
+      return false;
     });
 }
 
