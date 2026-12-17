@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """提示词外部文件加载器（热加载）。
 
 把「发给 AI 的提示词」从代码中剥离到仓库根目录的 .txt 文件，改动后无需重启
@@ -26,7 +25,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Match
+from re import Match
 
 logger = logging.getLogger("oap.prompts")
 
@@ -199,8 +198,10 @@ def _render(template: str, system: str, user: str) -> str:
 
     text = _COMMENT_LINE_RE.sub("", template)
     text = _BLOCK_RE.sub(_replace_block, text)
-    for key, value in values.items():
-        text = text.replace("{" + key + "}", value)
+    # 单次扫描替换：旧实现按 key 顺序做 str.replace，若 system 内容本身含有
+    # "{user}" 字面量，会在下一轮被替换成 user 正文，导致系统提示词被串改。
+    # 用一次正则回调，替换出的内容不再参与后续匹配。
+    text = re.sub(r"\{(system|user)\}", lambda m: values[m.group(1)], text)
     text = _BLANK_RE.sub("\n\n", text)
     return text.strip()
 

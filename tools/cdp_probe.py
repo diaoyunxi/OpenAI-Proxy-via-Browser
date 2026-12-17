@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """通过 Chrome DevTools Protocol 探查 chat.deepseek.com 的 DOM。
 
 用于在写/调试扩展选择器前，快速确认：
@@ -46,7 +45,9 @@ PROBE_JS = r"""
       ph: el.getAttribute('placeholder') || '',
       aria: el.getAttribute('aria-label') || '',
       role: el.getAttribute('role') || '',
-      rect: (() => { const r = el.getBoundingClientRect(); return {w: Math.round(r.width), h: Math.round(r.height), t: Math.round(r.top), l: Math.round(r.left)}; })()
+      rect: (() => { const r = el.getBoundingClientRect(); return {
+        w: Math.round(r.width), h: Math.round(r.height),
+        t: Math.round(r.top), l: Math.round(r.left)}; })()
     }));
   const buttons = Array.from(document.querySelectorAll('button, [role="button"]'))
     .filter(vis)
