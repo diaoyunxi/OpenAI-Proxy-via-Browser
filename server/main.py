@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """OpenAI-Proxy-via-Browser 网关服务入口。
 
 启动方式：
@@ -11,8 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+import math
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
+from typing import Any
 
 from bridge import (
     BrowserBridge,
@@ -193,6 +194,10 @@ def resolve_timeout(headers: Any) -> float:
     try:
         value = float(raw)
     except ValueError:
+        return CONFIG.request_timeout
+    # float("nan") / float("inf") 能绕过 min/max 的夹取；随后 int(nan * 1000)
+    # 会在派发任务时抛 ValueError，被兜底逻辑变成 500 内部错误。
+    if not math.isfinite(value):
         return CONFIG.request_timeout
     return min(max(value, 5.0), 3600.0)
 
@@ -401,7 +406,7 @@ async def stream_response(
             while True:
                 try:
                     item = await asyncio.wait_for(handle.queue.get(), timeout=1.0)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     if waiter.done():
                         break  # 任务已结束且队列已空
                     if await _check_disconnected(disconnect_checker):
@@ -500,10 +505,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     await websocket.accept()
     session_id = await bridge.register(websocket)
     if session_id is None:
-        try:
+        with suppress(RuntimeError):
             await websocket.close(code=4000, reason="handshake failed")
-        except RuntimeError:
-            pass
         return
 
     try:

@@ -26,10 +26,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install ruff bandit
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          pip install pytest
 
       - name: Lint with ruff
         run: |
           ruff check . --select F,E,S,B --output-format=github
+
+      - name: Test with pytest
+        run: |
+          python -m pytest tests -q
 
       - name: Security check with bandit
         run: |
