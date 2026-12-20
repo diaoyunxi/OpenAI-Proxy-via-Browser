@@ -97,6 +97,8 @@ class TaskHandle:
     error_code: str | None = None
     error_message: str | None = None
     accepted: bool = False
+    #: 派发该任务的扩展连接；用于断连清理与消息来源校验，避免不同连接互相干扰
+    session_id: str = ""
 
     def feed(self, text: str) -> None:
         """写入一段增量文本。
@@ -279,7 +281,10 @@ class BrowserBridge:
             return
         logger.info("扩展已断开：session=%s", session_id)
         for handle in list(self._tasks.values()):
-            if not handle.event.is_set():
+            # 只终止由这条连接派发、且尚未结束的任务。多个扩展可同时连接，
+            # 空闲连接断开（或心跳清理）时不应把活动连接上的在途任务全部打掉；
+            # 早期句柄没有 session_id 时保持原有兜底行为。
+            if (not handle.session_id or handle.session_id == session_id) and not handle.event.is_set():
                 handle.fail(GW_ERR_NO_BROWSER, "浏览器扩展已断开连接")
         if self._active is conn:
             self._active = next(iter(self._conns.values()), None)
@@ -339,6 +344,11 @@ class BrowserBridge:
         msg_type = message.get("type")
         request_id = str(message.get("request_id") or "")
         handle = self._tasks.get(request_id)
+        if handle is not None and handle.session_id and handle.session_id != session_id:
+            logger.warning(
+                "收到非本连接任务的消息：type=%s id=%s session=%s expect=%s",
+                msg_type, request_id, session_id, handle.session_id)
+            return
 
         if msg_type in (C2G_HEARTBEAT, C2G_HELLO):
             return
@@ -431,7 +441,10 @@ class BrowserBridge:
                 raise BrowserUnavailableError("浏览器扩展连接已丢失")
 
             request_id = f"req-{uuid.uuid4().hex}"
-            handle = TaskHandle(request_id=request_id, model=model, created=int(time.time()))
+            handle = TaskHandle(
+                request_id=request_id, model=model, created=int(time.time()),
+                session_id=conn.session_id,
+            )
             self._tasks[request_id] = handle
 
             sent = await conn.send_json(
