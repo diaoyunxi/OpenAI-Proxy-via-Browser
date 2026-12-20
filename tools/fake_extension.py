@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """模拟 Chrome 扩展侧，与运行中的 OAP 网关做端到端联调。
 
 用法：
@@ -76,11 +75,11 @@ def run_http_nonstream(host: str) -> None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:  # 联调脚本固定访问本机网关
             body = json.loads(resp.read())
             print(f"\n[http] 非流式 HTTP {resp.status} 响应:")
             print(json.dumps(body, ensure_ascii=False, indent=2))
-            assert body["choices"][0]["message"]["content"], "回复内容为空！"
+            assert body["choices"][0]["message"]["content"], "回复内容为空！"  # 联调自检
             print("[http] 非流式验证通过 ✓")
     except Exception as exc:
         print(f"\n[http] 非流式请求失败：{exc}", file=sys.stderr)
@@ -126,7 +125,7 @@ async def main() -> None:
             "tab": {"url": f"https://{args.host}/", "title": "DeepSeek Chat"},
         }))
         welcome = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
-        assert welcome.get("type") == "welcome", f"未收到 welcome: {welcome}"
+        assert welcome.get("type") == "welcome", f"未收到 welcome: {welcome}"  # 联调自检
         print(f"[ext] 已连接，session={welcome.get('session_id')}")
 
         # ---- 2. 先发起非流式 HTTP 请求（独立线程，不阻塞事件循环）----
@@ -144,7 +143,7 @@ async def main() -> None:
             while not http_done.is_set():
                 try:
                     msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     continue
                 mtype = msg.get("type")
                 if mtype == "ping":
@@ -189,7 +188,7 @@ async def main() -> None:
                 while not sse_done.is_set():
                     try:
                         msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         continue
                     mtype = msg.get("type")
                     if mtype == "ping":

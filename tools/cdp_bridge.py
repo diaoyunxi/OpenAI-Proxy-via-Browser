@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """CDP 桥：用 Chrome DevTools Protocol 驱动 chat.deepseek.com，
 模拟仓库中 Chrome 扩展（background.js + content.js）的行为，
 与 OAP 网关（ws://127.0.0.1:8080/ws）完成端到端联调。
@@ -33,16 +32,21 @@
 """
 import argparse
 import asyncio
+import contextlib
 import json
+import logging
 import re
 import sys
 import urllib.request
+from typing import Any
 
 try:
     import websockets
 except ImportError:
     print("缺少 websockets 库，请先: pip install websockets", file=sys.stderr)
     sys.exit(1)
+
+logger = logging.getLogger("oap.cdp_bridge")
 
 GATEWAY_WS = "ws://127.0.0.1:8080/ws"
 CDP_HTTP = "http://127.0.0.1:9222"
@@ -110,9 +114,11 @@ def clean_reply(new_region: str, echo_prompt: str = "") -> str:
       4. 压缩多余空行。
     """
     text = slice_response(new_region, echo_prompt)
+    # 先整体删除「已深度思考（用时 N 秒）」标题，再删 UI 噪音里的「深度思考」
+    # 徽标：顺序反了会先把标题拆成「已（用时 N 秒）」残留，THOUGHT_RE 再也匹配不上。
+    text = THOUGHT_RE.sub("", text)
     for snippet in UI_NOISE:
         text = text.replace(snippet, "")
-    text = THOUGHT_RE.sub("", text)
     text = WRAPPER_RE.sub("", text)
     text = re.sub(r"[ \t]*\n[ \t\n]+", "\n", text)
     return text.strip()
@@ -136,10 +142,9 @@ class CdpClient:
     async def close(self) -> None:
         if self._reader_task:
             self._reader_task.cancel()
-            try:
+            # 取消读循环时的 CancelledError / 关闭期异常均属正常收尾
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._reader_task
-            except (asyncio.CancelledError, Exception):
-                pass
         await self._ws.close()
 
     async def _read_loop(self) -> None:
@@ -154,7 +159,8 @@ class CdpClient:
                     if not fut.done():
                         fut.set_result(msg)
         except Exception:
-            pass
+            # WS 断开时读循环正常退出；此处不需要向上抛
+            logger.debug("CDP 读循环结束")
 
     async def call(self, method: str, params: dict | None = None, timeout: float = 20.0) -> dict:
         self._next_id += 1
@@ -189,7 +195,7 @@ class CdpClient:
 
 
 def find_tab_ws(host: str) -> str:
-    with urllib.request.urlopen(CDP_HTTP + "/json", timeout=5) as resp:
+    with urllib.request.urlopen(CDP_HTTP + "/json", timeout=5) as resp:  # 固定本地 CDP 地址
         tabs = json.loads(resp.read())
     for tab in tabs:
         if tab.get("type") == "page" and host in tab.get("url", "") and tab.get("webSocketDebuggerUrl"):
@@ -323,7 +329,7 @@ class FakeExtension:
                 "v": 1, "type": "done", "request_id": rid,
                 "text": text, "finish_reason": "stop",
             })
-        except asyncio.TimeoutError:
+        except TimeoutError:
             await self._send_to_gateway({"v": 1, "type": "error", "request_id": rid,
                                          "code": "task_timeout", "message": "CDP 页面操作超时"})
         except Exception as exc:
@@ -362,13 +368,13 @@ async def run_bridge(cdp: CdpClient, self_test: bool = False) -> None:
                              "X-OAP-Timeout": "120"},
                     method="POST",
                 )
-                with ur.urlopen(req, timeout=150) as resp:
+                with ur.urlopen(req, timeout=150) as resp:  # 自检请求固定指向本机网关
                     body = json.loads(resp.read())
-                    print("\n[self-test] 非流式 HTTP %d 响应:" % resp.status, flush=True)
+                    print(f"\n[self-test] 非流式 HTTP {resp.status} 响应:", flush=True)
                     print(json.dumps(body, ensure_ascii=False, indent=2), flush=True)
                     content = (body.get("choices", [{}])[0].get("message", {})
                                .get("content") or "")
-                    assert content.strip(), "回复内容为空！"
+                    assert content.strip(), "回复内容为空！"  # 自检脚本
                     print("[self-test] 端到端验证通过 ✓", flush=True)
 
             threading.Thread(target=http_worker, daemon=True).start()
@@ -378,7 +384,7 @@ async def run_bridge(cdp: CdpClient, self_test: bool = False) -> None:
             while True:
                 try:
                     raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     continue
                 msg = json.loads(raw)
                 mtype = msg.get("type")
