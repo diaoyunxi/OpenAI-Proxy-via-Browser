@@ -278,11 +278,14 @@ class BrowserBridge:
         if conn is None:
             return
         logger.info("扩展已断开：session=%s", session_id)
-        for handle in list(self._tasks.values()):
-            if not handle.event.is_set():
-                handle.fail(GW_ERR_NO_BROWSER, "浏览器扩展已断开连接")
-        if self._active is conn:
+        was_active = self._active is conn
+        if was_active:
             self._active = next(iter(self._conns.values()), None)
+            # 在途任务只派发给了活动连接；断开一条非活动（备用/过期）连接
+            # 不能把活动连接上正在执行的任务一并置为失败。
+            for handle in list(self._tasks.values()):
+                if not handle.event.is_set():
+                    handle.fail(GW_ERR_NO_BROWSER, "浏览器扩展已断开连接")
 
     @property
     def connected(self) -> bool:
