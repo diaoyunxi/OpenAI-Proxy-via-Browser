@@ -71,10 +71,19 @@ def test_render_conditional_blocks_and_comments():
     assert "<system>指令</system>" in _render(template, "指令", "问题")
 
 
-def test_render_prompt_template_public_entry():
+def test_render_prompt_template_public_entry(monkeypatch):
+    """固定模板内容：外部 prompt_template.txt 可能被用户合法定制（例如去掉
+    {system} 占位符），不应让本用例因环境差异而失败。"""
+    import prompt_files
+
+    monkeypatch.setattr(
+        prompt_files, "load_text",
+        lambda filename, default="": DEFAULT_PROMPT_TEMPLATE,
+    )
     text = render_prompt_template("规则：{user} 是字面量", "真正的问题")
     assert "规则：{user} 是字面量" in text
     assert "真正的问题" in text
+    assert "<system>" in text
 
 
 # ---------------------------------------------------------------- 超时解析
